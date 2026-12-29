@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Nigoh">
+<title>Nigoh</title>
+<style>
+  :root { --bg: #10232b; --ink: #f2f7f5; --mark: #ffd23f; }
+  body { margin: 0; background: var(--bg); color: var(--ink); text-align: center;
+         font-family: -apple-system, sans-serif;
+         padding: calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 12px); }
+  h1 { margin: 0 0 12px; font-size: 2.2rem; color: var(--mark); min-height: 1.3em; }
+  canvas { width: 100%; max-width: 480px; max-height: 65vh; object-fit: contain; border-radius: 12px; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  button { font-size: 1.1rem; padding: 14px 20px; margin: 8px 4px; border: 0;
+           border-radius: 10px; background: var(--mark); color: var(--bg); font-weight: 600; }
+  button:disabled { opacity: .4; }
+</style>
+</head>
+<body>
+<h1 id="text">Nigoh</h1>
+<video id="video" playsinline muted></video>
+<canvas id="canvas" width="480" height="640"></canvas>
+<div>
+  <button id="start">Kamerani yoqish</button>
+  <button id="calib" disabled>Kalibrovka</button>
+</div>
+<p>Kameraga to‘g‘ri qarab “Kalibrovka” tugmasini bosing.</p>
+
+<script type="module">
+const LIB = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+const text = document.getElementById("text");
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const startBtn = document.getElementById("start");
+const calibBtn = document.getElementById("calib");
+
+let landmarker, center = [0, 0], smooth = [0, 0], raw = [0, 0], lastTime = -1;
+
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+// Qorachiqning ko‘z ichidagi o‘rni
+function eye(p, a, b, iris) {
+  const [l, r] = [p[a], p[b]].sort((m, n) => m[0] - n[0]);
+  const width = dist(l, r);
+  const ux = (r[0] - l[0]) / width, uy = (r[1] - l[1]) / width;
+  const dx = p[iris][0] - (l[0] + r[0]) / 2;
+  const dy = p[iris][1] - (l[1] + r[1]) / 2;
+  return [(dx * ux + dy * uy) / width, (-dx * uy + dy * ux) / width];
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.readyState < 2 || video.currentTime === lastTime) return;
+  lastTime = video.currentTime;
+
+  const w = video.videoWidth, h = video.videoHeight;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+
+  // Tasvirni ko‘zgudek chizish
+  ctx.save();
+  ctx.translate(w, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(video, 0, 0, w, h);
+  ctx.restore();
+
+  const res = landmarker.detectForVideo(video, performance.now());
+  if (!res.faceLandmarks.length) {
+    text.textContent = "Yuz topilmadi";
+    calibBtn.disabled = true;
+    return;
+  }
+  calibBtn.disabled = false;
+
+  const p = res.faceLandmarks[0].map(m => [(1 - m.x) * w, m.y * h]);
+  const a = eye(p, 33, 133, 468), b = eye(p, 362, 263, 473);
+  const mid = [(p[468][0] + p[473][0]) / 2, (p[468][1] + p[473][1]) / 2];
+  const yaw = (p[1][0] - (p[234][0] + p[454][0]) / 2) / dist(p[454], p[234]);
+  const pitch = (p[1][1] - mid[1]) / dist(p[152], p[10]);
+
+  raw = [(a[0] + b[0]) / 2 + 0.6 * yaw, (a[1] + b[1]) + 0.8 * pitch];
+  smooth = smooth.map((s, i) => 0.7 * s + 0.3 * (raw[i] - center[i]));
+  const [gx, gy] = smooth;
+
+  const parts = [];
+  if (gy < -0.06) parts.push("TEPA");
+  if (gy > 0.06) parts.push("PAST");
+  if (gx < -0.06) parts.push("CHAP");
+  if (gx > 0.06) parts.push("O‘NG");
+  text.textContent = parts.join(" ") || "TO‘G‘RIGA";
+
+  ctx.strokeStyle = "#ff3b30";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(mid[0], mid[1]);
+  ctx.lineTo(mid[0] + gx * w, mid[1] + gy * w);
+  ctx.stroke();
+
+  ctx.fillStyle = "#32d74b";
+  for (const i of [468, 473]) {
+    ctx.beginPath();
+    ctx.arc(p[i][0], p[i][1], 4, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+}
+
+calibBtn.onclick = () => { center = [...raw]; smooth = [0, 0]; };
+
+startBtn.onclick = async () => {
+  startBtn.disabled = true;
+  text.textContent = "Yuklanmoqda…";
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+    await video.play();
+    const { FaceLandmarker, FilesetResolver } = await import(LIB + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(LIB + "/wasm");
+    landmarker = await FaceLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL },
+      runningMode: "VIDEO",
+      numFaces: 1
+    });
+    loop();
+  } catch (e) {
+    text.textContent = "Ochilmadi";
+    startBtn.disabled = false;
+    alert("Kameraga ruxsat bering va internetni tekshiring. Xato: " + e.message);
+  }
+};
+</script>
+</body>
+</html>
